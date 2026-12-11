@@ -14,10 +14,14 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 SLOT_SIZE = 0x200000
 IMAGE_BASE = 0x90000000
+IMAGE_LIMIT = 0x1F0000
+TRIAL_BASE = 0x90400000
 PUBLIC_DER_PREFIX = bytes.fromhex("302a300506032b6570032100")
 TRUSTED_HEADER = ROOT / "ota/trusted_key.h"
-MAGIC = b"FKNODE1\0"
-MANIFEST = struct.Struct("<8sII64s")
+LEGACY_MAGIC = b"FKNODE1\0"
+LEGACY_MANIFEST = struct.Struct("<8sII64s")
+MAGIC = b"FKNODE2\0"
+MANIFEST = struct.Struct("<8sIII64s64s")
 SIGNATURE_SIZE = 64
 
 
@@ -66,41 +70,62 @@ def keygen(key: Path, header: Path):
                       f"#define OTA_PUBLIC_KEY_BYTES {{{values}}}\n\n#endif\n", encoding="ascii")
 
 
-def check_image(data: bytes):
-    if not 8 <= len(data) <= SLOT_SIZE:
-        raise ValueError("The application must be between 8 bytes and 2 MiB")
+def check_image(data: bytes, base: int = IMAGE_BASE, maximum: int = IMAGE_LIMIT):
+    if not 8 <= len(data) <= maximum:
+        raise ValueError(f"The application must be between 8 and {maximum} bytes")
     stack, reset = struct.unpack_from("<II", data)
-    if stack != 0x24080000 or not reset & 1 or not IMAGE_BASE <= (reset & ~1) < IMAGE_BASE + len(data):
-        raise ValueError("Input must be the STM32 application BIN linked at 0x90000000")
+    if stack != 0x24080000 or not reset & 1 or not base <= (reset & ~1) < base + len(data):
+        raise ValueError(f"Input must be the STM32 application BIN linked at {base:#010x}")
 
 
-def package(key: Path, image: Path, version: int, output: Path):
+def package(key: Path, image: Path, trial_image: Path, version: int, output: Path):
     if not 1 < version <= 0xFFFFFFFF:
         raise ValueError("Firmware versions must be in the range 2 through 4294967295")
-    if output.resolve() in {image.resolve(), key.resolve()}:
+    if output.resolve() in {image.resolve(), trial_image.resolve(), key.resolve()}:
         raise ValueError("Use a separate output file")
     data = image.read_bytes()
+    trial = trial_image.read_bytes()
     check_image(data)
-    header = MANIFEST.pack(MAGIC, version, len(data), hashlib.sha512(data).digest())
+    check_image(trial, TRIAL_BASE)
+    header = MANIFEST.pack(MAGIC, version, len(data), len(trial), hashlib.sha512(data).digest(),
+                           hashlib.sha512(trial).digest())
     with temporary_file(header, output.resolve().parent) as message:
         signature = run("pkeyutl", "-sign", "-inkey", key, "-rawin", "-in", message)
     if len(signature) != SIGNATURE_SIZE:
         raise ValueError("Expected a 64-byte Ed25519 signature")
-    output.write_bytes(header + signature + data)
-    print(f"{output} (version {version}, {len(data)} bytes of firmware)")
+    output.write_bytes(header + signature + data + trial)
+    print(f"{output} (version {version}, {len(data)} application bytes, {len(trial)} trial bytes)")
 
 
 def verify(package_path: Path, expected_version: int, header: Path):
-    manifest_end = MANIFEST.size + SIGNATURE_SIZE
-    if not manifest_end + 8 <= package_path.stat().st_size <= manifest_end + SLOT_SIZE:
+    minimum = LEGACY_MANIFEST.size + SIGNATURE_SIZE + 8
+    maximum = MANIFEST.size + SIGNATURE_SIZE + 2 * IMAGE_LIMIT
+    if not minimum <= package_path.stat().st_size <= maximum:
         raise ValueError("Invalid OTA package size")
     package_data = package_path.read_bytes()
-    magic, version, size, digest = MANIFEST.unpack_from(package_data)
-    image = package_data[manifest_end:]
-    if (magic != MAGIC or version <= 1 or version != expected_version or size != len(image) or
-            digest != hashlib.sha512(image).digest()):
-        raise ValueError("OTA package format, release version, or image hash is invalid")
-    check_image(image)
+    magic = package_data[:8]
+    if magic == MAGIC:
+        _, version, size, trial_size, digest, trial_digest = MANIFEST.unpack_from(package_data)
+        manifest_size = MANIFEST.size
+        manifest_end = manifest_size + SIGNATURE_SIZE
+        image = package_data[manifest_end:manifest_end + size]
+        trial = package_data[manifest_end + size:]
+        if size != len(image) or trial_size != len(trial) or trial_digest != hashlib.sha512(trial).digest():
+            raise ValueError("OTA package size or trial image hash is invalid")
+        check_image(trial, TRIAL_BASE)
+        check_image(image)
+    elif magic == LEGACY_MAGIC:
+        _, version, size, digest = LEGACY_MANIFEST.unpack_from(package_data)
+        manifest_size = LEGACY_MANIFEST.size
+        manifest_end = manifest_size + SIGNATURE_SIZE
+        image = package_data[manifest_end:]
+        if size != len(image):
+            raise ValueError("Legacy OTA package size is invalid")
+        check_image(image, maximum=SLOT_SIZE)
+    else:
+        raise ValueError("Unknown OTA package format")
+    if version <= 1 or version != expected_version or digest != hashlib.sha512(image).digest():
+        raise ValueError("OTA release version or application image hash is invalid")
 
     definition = re.search(r"^\s*#define\s+OTA_PUBLIC_KEY_BYTES\s+\{([^{}]+)\}",
                            header.read_text(encoding="ascii"), re.MULTILINE)
@@ -110,8 +135,8 @@ def verify(package_path: Path, expected_version: int, header: Path):
 
     directory = package_path.resolve().parent
     with (temporary_file(PUBLIC_DER_PREFIX + raw_key, directory) as public_key,
-          temporary_file(package_data[:MANIFEST.size], directory) as manifest,
-          temporary_file(package_data[MANIFEST.size:manifest_end], directory) as signature):
+          temporary_file(package_data[:manifest_size], directory) as manifest,
+          temporary_file(package_data[manifest_size:manifest_end], directory) as signature):
         try:
             run("pkeyutl", "-verify", "-pubin", "-keyform", "DER", "-inkey", public_key,
                 "-rawin", "-in", manifest, "-sigfile", signature)
@@ -129,6 +154,7 @@ def main():
     release = commands.add_parser("pack")
     release.add_argument("--key", required=True, type=Path)
     release.add_argument("--image", required=True, type=Path)
+    release.add_argument("--trial-image", required=True, type=Path)
     release.add_argument("--version", required=True, type=int)
     release.add_argument("--output", required=True, type=Path)
     check = commands.add_parser("verify")
@@ -140,7 +166,7 @@ def main():
         if args.command == "keygen":
             keygen(args.key, args.header)
         elif args.command == "pack":
-            package(args.key, args.image, args.version, args.output)
+            package(args.key, args.image, args.trial_image, args.version, args.output)
         else:
             verify(args.package, args.version, args.header)
     except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError) as error:
